@@ -7,12 +7,15 @@ import shutil
 import subprocess
 import sys
 import threading
+import tempfile
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QObject, QThread, Signal, Qt, Slot
-from PySide6.QtGui import QAction, QFont
+from PySide6.QtGui import QAction, QFont, QFontDatabase, QImage, QPainter, QColor, QPainterPath, QPen
+from PySide6.QtCore import QRectF
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow,
@@ -38,6 +41,80 @@ def ffmpeg_path() -> str | None:
 
 def ffprobe_path() -> str | None:
     return shutil.which("ffprobe")
+
+
+
+# Estilos de edição: cada estilo pode ter seu próprio renderizador.
+VIDEO_W, VIDEO_H = 1368, 966
+CANVAS_W, CANVAS_H = 1440, 1920
+VIDEO_X, VIDEO_Y = 36, 808
+VIDEO_RADIUS = 24
+VIDEO_SPEED, VIDEO_ZOOM = 1.10, 1.05
+
+
+def social_overlay(path: Path, logo_path: str, text: str, system_font: str) -> None:
+    """Gera uma camada PNG estática com uma janela transparente para o vídeo."""
+    image = QImage(CANVAS_W, CANVAS_H, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QColor("white"))
+    logo = QImage(logo_path)
+    if logo.isNull():
+        raise ValueError("Não foi possível abrir a foto de perfil.")
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        circle = QPainterPath()
+        circle.addEllipse(QRectF(26, 78, 236, 236))
+        painter.save()
+        painter.setClipPath(circle)
+        painter.drawImage(QRectF(26, 78, 236, 236), logo)
+        painter.restore()
+        def font(family, pixels, bold=False):
+            f = QFont(family)
+            f.setPixelSize(pixels)
+            f.setBold(bold)
+            painter.setFont(f)
+        painter.setPen(QColor("black"))
+        font("Montserrat", 98, True)
+        painter.drawText(QRectF(290, 70, 1114, 116), int(Qt.AlignmentFlag.AlignVCenter), "Corte Dionisíaco")
+        font(system_font, 58)
+        painter.setPen(QColor(0, 0, 0, 128))
+        painter.drawText(QRectF(290, 182, 1114, 84), int(Qt.AlignmentFlag.AlignVCenter), "@cortedionisiaco")
+        painter.setPen(QColor("black"))
+        font("Montserrat", 60 if len(text) < 100 else 48, True)
+        rect = QRectF(56, 360, 1328, 424)
+        flags = int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop) | int(Qt.TextFlag.TextWordWrap)
+        bounds = painter.boundingRect(rect, flags, text)
+        if bounds.height() > rect.height() or bounds.width() > rect.width() + 1:
+            raise ValueError("Texto muito longo para o modelo. Reduza o texto do corte.")
+        painter.drawText(rect, flags, text)
+        hole = QPainterPath()
+        hole.addRoundedRect(QRectF(VIDEO_X, VIDEO_Y, VIDEO_W, VIDEO_H), VIDEO_RADIUS, VIDEO_RADIUS)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        painter.fillPath(hole, QColor("white"))
+    finally:
+        painter.end()
+    if not image.save(str(path), "PNG"):
+        raise RuntimeError("Não foi possível salvar a camada de edição.")
+
+
+def social_command(ffmpeg, source, start, end, overlay, target, has_audio):
+    duration = end - start
+    # Recorta antes de acelerar; zoom sobre o enquadramento que preenche a máscara.
+    graph = (
+        f"[0:v]trim=duration={duration},setpts=(PTS-STARTPTS)/{VIDEO_SPEED},"
+        f"scale=ceil(iw*sar/2)*2:ih,setsar=1,"
+        f"scale={math.ceil(VIDEO_W*VIDEO_ZOOM/2)*2}:{math.ceil(VIDEO_H*VIDEO_ZOOM/2)*2}:force_original_aspect_ratio=increase:force_divisible_by=2,"
+        f"crop={VIDEO_W}:{VIDEO_H},pad={CANVAS_W}:{CANVAS_H}:{VIDEO_X}:{VIDEO_Y}:white,setsar=1[base];"
+        "[base][1:v]overlay=0:0:eof_action=repeat,format=yuv420p[v]"
+    )
+    if has_audio:
+        graph += f";[0:a]atrim=duration={duration},asetpts=PTS-STARTPTS,atempo={VIDEO_SPEED}[a]"
+    cmd = [ffmpeg, "-hide_banner", "-y", "-ss", str(start), "-i", str(source),
+           "-i", str(overlay), "-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[v]"]
+    if has_audio:
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    return cmd + ["-t", str(duration/VIDEO_SPEED), "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-movflags", "+faststart", str(target)]
 
 
 class Worker(QObject):
@@ -217,6 +294,14 @@ class Worker(QObject):
         mode = self.kwargs["mode"]
         if not cuts:
             raise ValueError("Adicione pelo menos um trecho.")
+        style = self.kwargs.get("style", "none")
+        has_audio = False
+        if style == "social":
+            probe = ffprobe_path()
+            if not probe:
+                raise RuntimeError("FFprobe necessário para edição automática.")
+            info = subprocess.check_output([probe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=index", "-of", "csv=p=0", str(source)], text=True)
+            has_audio = bool(info.strip())
         for index, cut in enumerate(cuts, 1):
             if self._stop:
                 raise RuntimeError("Cortes interrompidos pelo usuário.")
@@ -251,19 +336,41 @@ class Worker(QObject):
             else:
                 command += ["-map", "0:v:0?", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-c:a", "aac", "-b:a", "192k"]
             command += ["-movflags", "+faststart", str(target)]
+            if style == "social":
+                with tempfile.TemporaryDirectory(prefix="clipter_") as temp:
+                    overlay = Path(temp) / "overlay.png"
+                    social_overlay(overlay, self.kwargs["logo"], cut.get("text") or raw_title, self.kwargs["system_font"])
+                    temporary_video = output / (".clipter_" + __import__("uuid").uuid4().hex + ".mp4")
+                    try:
+                        self._run_cut_command(social_command(ffmpeg, source, start, end, overlay, temporary_video, has_audio), target)
+                        temporary_video.replace(target)
+                    finally:
+                        temporary_video.unlink(missing_ok=True)
+                self.progress.emit(int(index * 100 / len(cuts)))
+                continue
             self.log.emit(f"Cortando {index}/{len(cuts)}: {filename}")
-            proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
-            while proc.poll() is None:
-                if self._stop:
-                    proc.terminate()
-                    raise RuntimeError("Corte interrompido pelo usuário.")
-                line = proc.stdout.readline() if proc.stdout else ""
-                if line:
-                    self.log.emit(line.rstrip())
-            if proc.returncode != 0:
-                raise RuntimeError(f"FFmpeg falhou ao gerar: {target.name}")
+            self._run_cut_command(command, target)
             self.progress.emit(int(index * 100 / len(cuts)))
         self.log.emit(f"{len(cuts)} corte(s) exportado(s) para {output}")
+
+    def _run_cut_command(self, command, target):
+        proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        tail = []
+        try:
+            for line in proc.stdout:
+                if self._stop:
+                    raise RuntimeError("Corte interrompido pelo usuário.")
+                tail.append(line.rstrip())
+                tail = tail[-12:]
+                self.log.emit(line.rstrip())
+            if proc.wait() != 0:
+                raise RuntimeError(f"FFmpeg falhou ao gerar {target.name}: " + "\n".join(tail))
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+            proc.stdout.close()
+
 
 
 class ClipterWindow(QMainWindow):
@@ -377,7 +484,7 @@ class ClipterWindow(QMainWindow):
 
     def _browse(self, field: QLineEdit, folder: bool):
         path = QFileDialog.getExistingDirectory(self, "Selecionar pasta") if folder else QFileDialog.getOpenFileName(
-            self, "Selecionar arquivo", "", "Vídeo/Áudio (*.mp4 *.mkv *.mov *.avi *.mp3 *.wav *.m4a *.flac);;Todos (*.*)"
+            self, "Selecionar arquivo", "", "Vídeo/Áudio (*.mp4 *.mkv *.mov *.avi *.mp3 *.wav *.m4a *.flac);;Imagens (*.png *.jpg *.jpeg *.webp);;Todos (*.*)"
         )[0]
         if path:
             field.setText(path)
@@ -509,6 +616,20 @@ class ClipterWindow(QMainWindow):
         mode_row.addWidget(self.cut_mode)
         sl.addLayout(mode_row)
         outer.addWidget(source_panel)
+        edit_panel, el = self._panel("Edição automática", "Escolha o modelo aplicado a todos os cortes.")
+        self.edit_style = QComboBox()
+        self.edit_style.addItem("Sem edição", "none")
+        self.edit_style.addItem("Estilo 1 — Corte Dionisíaco", "social")
+        self.edit_style.addItem("Estilo 2 — Em breve", "future2")
+        self.edit_style.addItem("Estilo 3 — Em breve", "future3")
+        for i in (2, 3):
+            self.edit_style.model().item(i).setEnabled(False)
+        el.addWidget(self.edit_style)
+        self.edit_logo = self._browse_row(el, "Foto de perfil", "Logo Dark.webp", False)
+        self.edit_logo.setText(str(APP_DIR / "Logo Dark.webp"))
+        self.edit_style.currentIndexChanged.connect(self._edit_style_changed)
+        self._edit_style_changed()
+        outer.addWidget(edit_panel)
 
         json_panel, jl = self._panel(
             "Importar lista de cortes (JSON)",
@@ -557,6 +678,11 @@ class ClipterWindow(QMainWindow):
         page_layout.addWidget(page_scroll)
         return page
 
+    def _edit_style_changed(self):
+        enabled = self.edit_style.currentData() == "social"
+        self.cut_mode.setEnabled(not enabled)
+        self.edit_logo.setEnabled(enabled)
+
     def _browse_cut_json(self):
         path = QFileDialog.getOpenFileName(
             self, "Selecionar lista de cortes", "", "Arquivos JSON (*.json)"
@@ -604,6 +730,7 @@ class ClipterWindow(QMainWindow):
                     raise ValueError(f"Item {index}: title deve ser texto.")
                 validated.append({
                     "title": title,
+                    "text": str(item.get("text") or ""),
                     "start": self._format_cut_time(start_seconds),
                     "end": self._format_cut_time(end_seconds),
                 })
@@ -615,6 +742,7 @@ class ClipterWindow(QMainWindow):
                 self._add_cut_row()
                 row = self.cut_rows[-1]
                 row["title"].setText(item["title"])
+                row["text"].setPlainText(item["text"])
                 row["start"].setText(item["start"])
                 row["end"].setText(item["end"])
             QMessageBox.information(self, "JSON carregado", f"{len(validated)} trecho(s) importado(s).")
@@ -641,8 +769,12 @@ class ClipterWindow(QMainWindow):
         delete = QPushButton("Remover")
         delete.clicked.connect(lambda: self._remove_cut_row(row))
         layout.addWidget(delete, 0, 6)
+        text = QTextEdit()
+        text.setPlaceholderText("Texto da edição (opcional; usa o título se vazio)")
+        text.setFixedHeight(65)
+        layout.addWidget(text, 1, 1, 1, 6)
         self.cut_list_layout.addWidget(row)
-        self.cut_rows.append({"widget": row, "title": title, "start": start, "end": end})
+        self.cut_rows.append({"widget": row, "title": title, "start": start, "end": end, "text": text})
 
     def _remove_cut_row(self, widget: QWidget):
         if len(self.cut_rows) <= 1:
@@ -734,7 +866,7 @@ class ClipterWindow(QMainWindow):
                 end = self._parse_time(row["end"].text())
                 if start < 0 or end <= start:
                     raise ValueError(f"Confira início e fim do trecho {i}.")
-                cuts.append({"title": title, "start": start, "end": end})
+                cuts.append({"title": title, "start": start, "end": end, "text": row["text"].toPlainText().strip()})
             explicit_names = [
                 re.sub(r'[<>:"/\\|?*]+', "_", c["title"]).strip(" .").casefold()
                 for c in cuts if c["title"].strip()
@@ -744,13 +876,21 @@ class ClipterWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Tempo inválido", str(exc))
             return
+        style = self.edit_style.currentData()
+        if style == "social":
+            if not Path(self.edit_logo.text()).is_file():
+                QMessageBox.warning(self, "Foto de perfil", "Selecione uma imagem válida.")
+                return
+            if "Montserrat" not in QFontDatabase.families():
+                QMessageBox.warning(self, "Fonte ausente", "Instale a fonte Montserrat no Windows antes de usar este estilo.")
+                return
         self.cut_bar.setValue(0)
         self._launch("cut", self.cut_button, self.cut_bar, self.cut_status,
                      None, source=source, folder=folder, cuts=cuts,
-                     mode=self.cut_mode.currentText())
+                     mode=self.cut_mode.currentText(), style=style, logo=self.edit_logo.text(), system_font=QApplication.font().family())
 
     def _launch(self, task, button, bar, status, log, **kwargs):
-        if self.thread and self.thread.isRunning():
+        if self.thread is not None:
             QMessageBox.information(self, "Processamento", "Já existe uma tarefa em execução.")
             return
 
@@ -781,8 +921,14 @@ class ClipterWindow(QMainWindow):
         self.worker.done.connect(self._on_worker_done, queued)
         self.worker.done.connect(self.thread.quit)
         self.worker.done.connect(self.worker.deleteLater)
+        self.thread.finished.connect(self._clear_thread, queued)
         self.thread.finished.connect(self.thread.deleteLater)
         self.thread.start()
+
+    @Slot()
+    def _clear_thread(self):
+        self.thread = None
+        self.worker = None
 
     @Slot(str)
     def _on_worker_log(self, message):
@@ -815,7 +961,8 @@ class ClipterWindow(QMainWindow):
     def _task_done(self, button, status, log, ok, message):
         button.setEnabled(True)
         status.setText(message)
-        log.append(("\n✓ " if ok else "\n✕ ") + message)
+        if log is not None:
+            log.append(("\n✓ " if ok else "\n✕ ") + message)
         if ok:
             QMessageBox.information(self, "Concluído", message)
         else:
