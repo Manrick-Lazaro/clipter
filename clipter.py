@@ -483,8 +483,18 @@ class ClipterWindow(QMainWindow):
 
     def _cut_page(self):
         page = QWidget()
-        outer = QVBoxLayout(page)
-        outer.setContentsMargins(0, 8, 0, 0)
+        page_layout = QVBoxLayout(page)
+        page_layout.setContentsMargins(0, 0, 0, 0)
+        page_scroll = QScrollArea()
+        page_scroll.setWidgetResizable(True)
+        page_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        page_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+
+        content = QWidget()
+        outer = QVBoxLayout(content)
+        outer.setContentsMargins(0, 8, 8, 8)
+        outer.setSpacing(12)
+
         title = QLabel("Corte de Trechos em Lote")
         title.setStyleSheet("font-size:28px;font-weight:800;")
         outer.addWidget(title)
@@ -526,13 +536,13 @@ class ClipterWindow(QMainWindow):
         heading.addWidget(add_btn)
         outer.addLayout(heading)
         self.cut_list_frame = QFrame()
+        self.cut_list_frame.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
+        )
         self.cut_list_layout = QVBoxLayout(self.cut_list_frame)
         self.cut_list_layout.setContentsMargins(0, 0, 0, 0)
         self.cut_list_layout.setSpacing(7)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(self.cut_list_frame)
-        outer.addWidget(scroll, 1)
+        outer.addWidget(self.cut_list_frame, 1)
         self._add_cut_row()
         self._add_cut_row()
         bottom, bl = self._panel("Exportação em Lote")
@@ -542,7 +552,9 @@ class ClipterWindow(QMainWindow):
         self.cut_button.clicked.connect(self._start_cut)
         bl.addWidget(self.cut_button)
         outer.addWidget(bottom)
-        self.cut_log = self._log_box(outer, "Registro de cortes", compact=True)
+
+        page_scroll.setWidget(content)
+        page_layout.addWidget(page_scroll)
         return page
 
     def _browse_cut_json(self):
@@ -605,7 +617,6 @@ class ClipterWindow(QMainWindow):
                 row["title"].setText(item["title"])
                 row["start"].setText(item["start"])
                 row["end"].setText(item["end"])
-            self.cut_log.append(f"{len(validated)} trecho(s) carregado(s) de {path.name}.")
             QMessageBox.information(self, "JSON carregado", f"{len(validated)} trecho(s) importado(s).")
         except (OSError, json.JSONDecodeError, TypeError, ValueError) as exc:
             QMessageBox.critical(self, "Erro no JSON", str(exc))
@@ -733,10 +744,9 @@ class ClipterWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "Tempo inválido", str(exc))
             return
-        self.cut_log.clear()
         self.cut_bar.setValue(0)
         self._launch("cut", self.cut_button, self.cut_bar, self.cut_status,
-                     self.cut_log, source=source, folder=folder, cuts=cuts,
+                     None, source=source, folder=folder, cuts=cuts,
                      mode=self.cut_mode.currentText())
 
     def _launch(self, task, button, bar, status, log, **kwargs):
