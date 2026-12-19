@@ -9,7 +9,7 @@ import sys
 import threading
 import tempfile
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -50,6 +50,101 @@ CANVAS_W, CANVAS_H = 1440, 1920
 VIDEO_X, VIDEO_Y = 36, 808
 VIDEO_RADIUS = 24
 VIDEO_SPEED, VIDEO_ZOOM = 1.10, 1.05
+
+
+# Estilo 2 — Frequência Off
+@dataclass(frozen=True)
+class OvniConfig:
+    canvas_w: int = 1080
+    canvas_h: int = 1920
+    background_opacity: float = 0.70
+    mask_size: int = 880
+    text_w: int = 865
+    text_h: int = 333
+    text_y: int = 184
+    text_radius: int = 10
+    text_font_px: int = 56  # Aproximação do tamanho 7 do CapCut.
+    text_padding: int = 24
+    video_zoom: float = 1.00
+    video_speed: float = 1.00
+
+    def video_rect(self):
+        # Máscara Película reversa: faixa horizontal central.
+        # Calibração visual: tamanho 880 equivale a ~1016 px de altura.
+        height = max(2, min(self.canvas_h, round(1016 * self.mask_size / 880 / 2) * 2))
+        y = (self.canvas_h - height) // 2
+        return 0, y - y % 2, self.canvas_w, height
+
+
+OVNI_CONFIG = OvniConfig()
+
+
+def ovni_overlay(path: Path, background_path: str, text: str, config: OvniConfig) -> None:
+    """Fundo escurecido, máscara invertida e caixa de texto sobre o vídeo."""
+    image = QImage(config.canvas_w, config.canvas_h, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(QColor("black"))
+    background = QImage(background_path)
+    if background.isNull():
+        raise ValueError("Não foi possível abrir o fundo do Frequência Ovni.")
+    painter = QPainter(image)
+    try:
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        # Preenche o quadro sem deformar o fundo.
+        scale = max(config.canvas_w / background.width(), config.canvas_h / background.height())
+        w, h = background.width() * scale, background.height() * scale
+        painter.setOpacity(config.background_opacity)
+        painter.drawImage(QRectF((config.canvas_w-w)/2, (config.canvas_h-h)/2, w, h), background)
+        painter.setOpacity(1.0)
+
+        # A faixa central fica transparente; o FFmpeg coloca o vídeo atrás.
+        x, y, w, h = config.video_rect()
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Clear)
+        painter.fillRect(QRectF(x, y, w, h), QColor("white"))
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
+        box = QRectF((config.canvas_w-config.text_w)/2, config.text_y, config.text_w, config.text_h)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor("white"))
+        painter.drawRoundedRect(box, config.text_radius, config.text_radius)
+
+        font = QFont("Montserrat")
+        font.setPixelSize(config.text_font_px)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.setPen(QColor("black"))
+        p = config.text_padding
+        text_rect = box.adjusted(p, p, -p, -p)
+        flags = int(Qt.AlignmentFlag.AlignCenter) | int(Qt.TextFlag.TextWordWrap)
+        bounds = painter.boundingRect(text_rect, flags, text)
+        if bounds.height() > text_rect.height() or bounds.width() > text_rect.width() + 1:
+            raise ValueError("Texto muito longo para a caixa do Frequência Ovni. Reduza o texto.")
+        painter.drawText(text_rect, flags, text)
+    finally:
+        painter.end()
+    if not image.save(str(path), "PNG"):
+        raise RuntimeError("Não foi possível salvar a camada do Frequência Ovni.")
+
+
+def ovni_command(ffmpeg, source, start, end, overlay, target, has_audio, config):
+    duration = end - start
+    x, y, w, h = config.video_rect()
+    speed, zoom = config.video_speed, config.video_zoom
+    graph = (
+        f"[0:v:0]trim=duration={duration},setpts=(PTS-STARTPTS)/{speed},"
+        "scale=ceil(iw*sar/2)*2:ih,setsar=1,"
+        f"scale={math.ceil(w*zoom/2)*2}:{math.ceil(h*zoom/2)*2}:force_original_aspect_ratio=increase:force_divisible_by=2,"
+        f"crop={w}:{h},pad={config.canvas_w}:{config.canvas_h}:{x}:{y}:black,setsar=1[base];"
+        "[base][1:v:0]overlay=0:0:eof_action=repeat,format=yuv420p[v]"
+    )
+    if has_audio:
+        graph += f";[0:a:0]atrim=duration={duration},asetpts=PTS-STARTPTS,atempo={speed}[a]"
+    cmd = [ffmpeg, "-hide_banner", "-y", "-ss", str(start), "-i", str(source),
+           "-i", str(overlay), "-filter_complex_threads", "1", "-filter_complex", graph, "-map", "[v]"]
+    if has_audio:
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "192k"]
+    return cmd + ["-t", str(duration/speed), "-c:v", "libx264", "-preset", "medium",
+                  "-crf", "18", "-movflags", "+faststart", str(target)]
 
 
 def social_overlay(path: Path, logo_path: str, text: str, system_font: str) -> None:
@@ -296,7 +391,7 @@ class Worker(QObject):
             raise ValueError("Adicione pelo menos um trecho.")
         style = self.kwargs.get("style", "none")
         has_audio = False
-        if style == "social":
+        if style in ("social", "ovni"):
             probe = ffprobe_path()
             if not probe:
                 raise RuntimeError("FFprobe necessário para edição automática.")
@@ -336,13 +431,22 @@ class Worker(QObject):
             else:
                 command += ["-map", "0:v:0?", "-map", "0:a:0?", "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-c:a", "aac", "-b:a", "192k"]
             command += ["-movflags", "+faststart", str(target)]
-            if style == "social":
+            if style in ("social", "ovni"):
+                self.log.emit(f"Editando {index}/{len(cuts)}: {filename}")
                 with tempfile.TemporaryDirectory(prefix="clipter_") as temp:
                     overlay = Path(temp) / "overlay.png"
-                    social_overlay(overlay, self.kwargs["logo"], cut.get("text") or raw_title, self.kwargs["system_font"])
+                    text = cut.get("text") or raw_title
+                    if style == "social":
+                        social_overlay(overlay, self.kwargs["logo"], text, self.kwargs["system_font"])
+                    else:
+                        ovni_overlay(overlay, self.kwargs["background"], text, self.kwargs["ovni_config"])
                     temporary_video = output / (".clipter_" + __import__("uuid").uuid4().hex + ".mp4")
                     try:
-                        self._run_cut_command(social_command(ffmpeg, source, start, end, overlay, temporary_video, has_audio), target)
+                        if style == "social":
+                            edited_command = social_command(ffmpeg, source, start, end, overlay, temporary_video, has_audio)
+                        else:
+                            edited_command = ovni_command(ffmpeg, source, start, end, overlay, temporary_video, has_audio, self.kwargs["ovni_config"])
+                        self._run_cut_command(edited_command, target)
                         temporary_video.replace(target)
                     finally:
                         temporary_video.unlink(missing_ok=True)
@@ -620,13 +724,45 @@ class ClipterWindow(QMainWindow):
         self.edit_style = QComboBox()
         self.edit_style.addItem("Sem edição", "none")
         self.edit_style.addItem("Estilo 1 — Corte Dionisíaco", "social")
-        self.edit_style.addItem("Estilo 2 — Em breve", "future2")
+        self.edit_style.addItem("Estilo 2 — Frequência Ovni", "ovni")
         self.edit_style.addItem("Estilo 3 — Em breve", "future3")
-        for i in (2, 3):
-            self.edit_style.model().item(i).setEnabled(False)
+        self.edit_style.model().item(3).setEnabled(False)
         el.addWidget(self.edit_style)
-        self.edit_logo = self._browse_row(el, "Foto de perfil", "Logo Dark.webp", False)
-        self.edit_logo.setText(str(APP_DIR / "Logo Dark.webp"))
+        self.social_settings = QWidget()
+        social_layout = QVBoxLayout(self.social_settings)
+        social_layout.setContentsMargins(0, 0, 0, 0)
+        self.edit_logo = self._browse_row(social_layout, "Foto de perfil", "Logo Dark.webp", False)
+        self.edit_logo.setText(str(APP_DIR / "assets" / "Logo-CD.webp"))
+        el.addWidget(self.social_settings)
+
+        self.ovni_settings = QWidget()
+        ovni_layout = QVBoxLayout(self.ovni_settings)
+        ovni_layout.setContentsMargins(0, 0, 0, 0)
+        ovni_layout.addWidget(QLabel("Configurações — Frequência Ovni"))
+        self.ovni_background = self._browse_row(ovni_layout, "Imagem de fundo", "background.webp", False)
+        self.ovni_background.setText(str(APP_DIR / "assets" / "background-FO.webp"))
+        controls = QGridLayout()
+        self.ovni_opacity = QSpinBox()
+        self.ovni_opacity.setRange(0, 100)
+        self.ovni_opacity.setSuffix("%")
+        self.ovni_opacity.setValue(round(OVNI_CONFIG.background_opacity * 100))
+        self.ovni_zoom = QSpinBox()
+        self.ovni_zoom.setRange(100, 300)
+        self.ovni_zoom.setSuffix("%")
+        self.ovni_zoom.setValue(round(OVNI_CONFIG.video_zoom * 100))
+        self.ovni_mask = QSpinBox()
+        self.ovni_mask.setRange(100, 1600)
+        self.ovni_mask.setValue(OVNI_CONFIG.mask_size)
+        for i, (label, field) in enumerate((
+            ("Opacidade do fundo", self.ovni_opacity),
+            ("Zoom do vídeo", self.ovni_zoom),
+            ("Tamanho da máscara", self.ovni_mask),
+        )):
+            controls.addWidget(self._muted(label), 0, i)
+            controls.addWidget(field, 1, i)
+        ovni_layout.addLayout(controls)
+        ovni_layout.addWidget(self._muted(f"Exportação: {OVNI_CONFIG.canvas_w} × {OVNI_CONFIG.canvas_h} px"))
+        el.addWidget(self.ovni_settings)
         self.edit_style.currentIndexChanged.connect(self._edit_style_changed)
         self._edit_style_changed()
         outer.addWidget(edit_panel)
@@ -679,9 +815,10 @@ class ClipterWindow(QMainWindow):
         return page
 
     def _edit_style_changed(self):
-        enabled = self.edit_style.currentData() == "social"
-        self.cut_mode.setEnabled(not enabled)
-        self.edit_logo.setEnabled(enabled)
+        style = self.edit_style.currentData()
+        self.cut_mode.setEnabled(style == "none")
+        self.social_settings.setVisible(style == "social")
+        self.ovni_settings.setVisible(style == "ovni")
 
     def _browse_cut_json(self):
         path = QFileDialog.getOpenFileName(
@@ -881,13 +1018,26 @@ class ClipterWindow(QMainWindow):
             if not Path(self.edit_logo.text()).is_file():
                 QMessageBox.warning(self, "Foto de perfil", "Selecione uma imagem válida.")
                 return
+        if style == "ovni":
+            if not Path(self.ovni_background.text()).is_file():
+                QMessageBox.warning(self, "Fundo", "Selecione uma imagem de fundo válida.")
+                return
+        if style in ("social", "ovni"):
             if "Montserrat" not in QFontDatabase.families():
                 QMessageBox.warning(self, "Fonte ausente", "Instale a fonte Montserrat no Windows antes de usar este estilo.")
                 return
+        ovni_config = replace(
+            OVNI_CONFIG,
+            background_opacity=self.ovni_opacity.value() / 100,
+            video_zoom=self.ovni_zoom.value() / 100,
+            mask_size=self.ovni_mask.value(),
+        )
         self.cut_bar.setValue(0)
         self._launch("cut", self.cut_button, self.cut_bar, self.cut_status,
                      None, source=source, folder=folder, cuts=cuts,
-                     mode=self.cut_mode.currentText(), style=style, logo=self.edit_logo.text(), system_font=QApplication.font().family())
+                     mode=self.cut_mode.currentText(), style=style, logo=self.edit_logo.text(),
+                     system_font=QApplication.font().family(), background=self.ovni_background.text(),
+                     ovni_config=ovni_config)
 
     def _launch(self, task, button, bar, status, log, **kwargs):
         if self.thread is not None:
